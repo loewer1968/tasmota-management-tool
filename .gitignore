@@ -1,0 +1,17 @@
+# Local Tasmota backups and command history may contain credentials/device data.
+Backups/
+*.dmp
+*.bin
+*.factory.bin
+*.json
+command.hist
+logs/
+
+# Python build/runtime artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
