@@ -38,4 +38,4 @@ Bei USB-Firmwareupdates ein zum Gerät passendes Factory-Image verwenden. Ein vo
 
 Gerätebackups, Firmwaredateien, Befehlsverlauf und Logs sind lokale Nutzerdaten. Sie sind in `.gitignore` eingetragen und gehören nicht in ein öffentliches Repository. Vor jedem Commit bitte `git status` prüfen.
 
-Das Projekt enthält derzeit keine Lizenzdatei. Vor einer öffentlichen Veröffentlichung muss eine passende Lizenz gewählt und ergänzt werden; bis dahin ist keine Wiederverwendung durch Dritte lizenziert.
+Der Quellcode dieses Projekts steht unter der MIT-Lizenz. Siehe [LICENSE](LICENSE).
