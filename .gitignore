@@ -7,6 +7,9 @@ Backups/
 command.hist
 logs/
 
+# Independent upstream clone; do not add it as an embedded repository.
+/uptime-kuma/
+
 # Python build/runtime artifacts
 __pycache__/
 *.py[cod]
@@ -15,3 +18,8 @@ __pycache__/
 venv/
 build/
 dist/
+# Independent Tasmota LAN Monitor repository
+/tasmota-lan-monitor/
+
+# Local deployment copy may contain device-specific monitor targets.
+/lan-monitor-berry/

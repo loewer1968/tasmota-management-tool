@@ -25,6 +25,8 @@ from .data import device_details, flatten
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+MCP_CALL_LOG_PATH = PROJECT_ROOT / "logs" / "tasmota_mcp_calls.jsonl"
+MCP_SERVER_URL = "http://127.0.0.1:8765/mcp"
 
 
 def configure_logging():
@@ -43,6 +45,105 @@ def configure_logging():
     return str(log_path)
 
 
+class MCPCallLogWindow(tk.Toplevel):
+    """Live view of privacy-conscious MCP tool-call events."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Tasmota MCP-Aufrufprotokoll")
+        self.geometry("900x520")
+        self.minsize(620, 320)
+        self.log_path = MCP_CALL_LOG_PATH
+        self.offset = 0
+        self.follow_tail = tk.BooleanVar(value=True)
+
+        toolbar = ttk.Frame(self, padding=8)
+        toolbar.pack(fill="x")
+        ttk.Label(toolbar, text=f"Logdatei: {self.log_path}").pack(side="left", fill="x", expand=True)
+        ttk.Checkbutton(toolbar, text="Zum neuesten Eintrag springen", variable=self.follow_tail).pack(side="right")
+        body = ttk.Frame(self, padding=(8, 0, 8, 8))
+        body.pack(fill="both", expand=True)
+        self.output = tk.Text(body, wrap="none", font=("Consolas", 10), state="disabled")
+        scroll_y = ttk.Scrollbar(body, orient="vertical", command=self.output.yview)
+        scroll_x = ttk.Scrollbar(body, orient="horizontal", command=self.output.xview)
+        self.output.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        self.output.grid(row=0, column=0, sticky="nsew")
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x.grid(row=1, column=0, sticky="ew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self._load_recent()
+        self.after(300, self._poll)
+
+    def _append(self, text):
+        self.output.configure(state="normal")
+        self.output.insert("end", text + "\n")
+        # Keep the view bounded even when the MCP server runs for a long time.
+        if int(self.output.index("end-1c").split(".")[0]) > 4000:
+            self.output.delete("1.0", "1000.0")
+        if self.follow_tail.get():
+            self.output.see("end")
+        self.output.configure(state="disabled")
+
+    @staticmethod
+    def _format_event(event):
+        stamp = event.get("time", "")
+        if "T" in stamp:
+            stamp = stamp.split("T", 1)[1].split("+", 1)[0]
+        tool = event.get("tool", "MCP")
+        phase = event.get("phase", "")
+        if phase == "start":
+            arguments = event.get("arguments", {})
+            suffix = " " + json.dumps(arguments, ensure_ascii=False) if arguments else ""
+            return f"{stamp}  → {tool}{suffix}"
+        if phase == "done":
+            return f"{stamp}  ✓ {tool} — {event.get('summary', 'abgeschlossen')} ({event.get('duration_ms', 0)} ms)"
+        if phase == "error":
+            return f"{stamp}  ✗ {tool} — {event.get('error', 'Fehler')} ({event.get('duration_ms', 0)} ms)"
+        return json.dumps(event, ensure_ascii=False)
+
+    def _load_recent(self):
+        if not self.log_path.exists():
+            return
+        try:
+            size = self.log_path.stat().st_size
+            start = max(0, size - 200_000)
+            with self.log_path.open("rb") as source:
+                source.seek(start)
+                if start:
+                    source.readline()
+                lines = source.readlines()
+                self.offset = source.tell()
+            for raw in lines[-500:]:
+                try:
+                    self._append(self._format_event(json.loads(raw.decode("utf-8"))))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+        except OSError:
+            self._append("Logdatei konnte nicht gelesen werden.")
+
+    def _poll(self):
+        if not self.winfo_exists():
+            return
+        try:
+            if self.log_path.exists():
+                size = self.log_path.stat().st_size
+                if size < self.offset:
+                    self.offset = 0
+                with self.log_path.open("rb") as source:
+                    source.seek(self.offset)
+                    data = source.read()
+                    self.offset = source.tell()
+                for raw in data.splitlines():
+                    try:
+                        self._append(self._format_event(json.loads(raw.decode("utf-8"))))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+        except OSError:
+            pass
+        self.after(500, self._poll)
+
+
 class ManagementToolApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -52,6 +153,8 @@ class ManagementToolApp(tk.Tk):
         self.rows = []
         self.pin_rows = []
         self.path = None
+        self.mcp_process = None
+        self.mcp_log_window = None
         self._build()
 
     def _build(self):
@@ -59,10 +162,21 @@ class ManagementToolApp(tk.Tk):
         bar.pack(fill="x")
         ttk.Button(bar, text="Backupdatei öffnen…", command=self.open_file).pack(side="left")
         ttk.Button(bar, text="Berry-Dateien öffnen…", command=self.open_berry_files).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Berry-Dateimanager…", command=self.open_berry_manager).pack(side="left", padx=(6, 0))
         ttk.Label(bar, text="Suchen:").pack(side="left", padx=(18, 5))
         self.query = tk.StringVar()
         self.query.trace_add("write", lambda *_: self.refresh())
         ttk.Entry(bar, textvariable=self.query, width=30).pack(side="left", fill="x", expand=True)
+        mcp_bar = ttk.Frame(self, padding=(10, 0, 10, 6))
+        mcp_bar.pack(fill="x")
+        ttk.Label(mcp_bar, text="Berry-MCP:").pack(side="left")
+        self.mcp_status = tk.StringVar(value="gestoppt")
+        ttk.Label(mcp_bar, textvariable=self.mcp_status).pack(side="left", padx=(5, 12))
+        self.mcp_start_button = ttk.Button(mcp_bar, text="MCP starten", command=self.start_mcp_server)
+        self.mcp_start_button.pack(side="left")
+        self.mcp_stop_button = ttk.Button(mcp_bar, text="MCP stoppen", command=self.stop_mcp_server, state="disabled")
+        self.mcp_stop_button.pack(side="left", padx=(5, 0))
+        ttk.Button(mcp_bar, text="MCP-Aufruflog…", command=self.open_mcp_call_log).pack(side="left", padx=(5, 0))
         self.status = ttk.Label(self, text="Bitte eine Tasmota-Backupdatei auswählen.", padding=(10, 0, 10, 8))
         self.status.pack(fill="x")
         notebook = ttk.Notebook(self)
@@ -189,6 +303,7 @@ class ManagementToolApp(tk.Tk):
         self.refresh_ports()
 
         console_frame = ttk.Frame(notebook, padding=10)
+        self.console_frame = console_frame
         notebook.add(console_frame, text="Serielle Konsole")
         ttk.Label(console_frame, text="COM-Port:").grid(row=0, column=0, sticky="w", padx=(0, 6))
         self.console_port_box = ttk.Combobox(console_frame, textvariable=self.port_var, width=16)
@@ -271,6 +386,7 @@ class ManagementToolApp(tk.Tk):
         self.after(100, self._drain_console_queue)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.refresh_ports()
+        self.after(500, self._refresh_mcp_server_state)
 
     @staticmethod
     def _make_code_view(parent):
@@ -338,6 +454,11 @@ class ManagementToolApp(tk.Tk):
                 logging.exception("Berry-Quelldatei konnte nicht gelesen werden: %s", path)
                 sections.append(f"===== {os.path.basename(path)} =====\nDatei konnte nicht gelesen werden.")
         self._set_text(self.berry_text, "\n\n".join(sections))
+
+    def open_berry_manager(self):
+        from .berry_manager import BerryManagerWindow
+
+        BerryManagerWindow(self)
 
     def choose_firmware(self):
         path = filedialog.askopenfilename(
@@ -684,7 +805,94 @@ class ManagementToolApp(tk.Tk):
             pass
         self.after(100, self._drain_console_queue)
 
+    def start_mcp_server(self):
+        if self.mcp_process and self.mcp_process.poll() is None:
+            self.mcp_status.set(f"läuft auf {MCP_SERVER_URL}")
+            return
+        host = self.console_host_var.get().strip()
+        if not host:
+            messagebox.showerror("Tasmota-Host fehlt", "Trage zuerst auf dem Tab «Serielle Konsole» den TCP/IP-Host oder die IP ein.", parent=self)
+            self.notebook.select(self.console_frame)
+            return
+        try:
+            device_port = int(self.console_http_port_var.get().strip())
+            if not 1 <= device_port <= 65535:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Ungültiger HTTP-Port", "Der Tasmota-HTTP-Port muss zwischen 1 und 65535 liegen.", parent=self)
+            self.notebook.select(self.console_frame)
+            return
+
+        env = os.environ.copy()
+        env.update({
+            "TASMOTA_HOST": host,
+            "TASMOTA_PORT": str(device_port),
+            "TASMOTA_USERNAME": self.console_user_var.get().strip() or "admin",
+            "TASMOTA_PASSWORD": self.console_password_var.get(),
+            "TASMOTA_BERRY_DIR": str(PROJECT_ROOT / "lan-monitor-berry"),
+            "TASMOTA_MCP_LOG": str(MCP_CALL_LOG_PATH),
+        })
+        venv_python = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+        python_exe = str(venv_python if venv_python.is_file() else Path(sys.executable))
+        server_script = PROJECT_ROOT / "tasmota_management_tool" / "tasmota_mcp.py"
+        command = [python_exe, str(server_script), "--transport", "streamable-http",
+                   "--host", "127.0.0.1", "--port", "8765"]
+        server_log = PROJECT_ROOT / "logs" / "tasmota_mcp_server.log"
+        try:
+            server_log.parent.mkdir(parents=True, exist_ok=True)
+            with server_log.open("a", encoding="utf-8") as output:
+                self.mcp_process = subprocess.Popen(
+                    command, cwd=str(PROJECT_ROOT), env=env,
+                    stdout=output, stderr=output,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            self.mcp_status.set("starte…")
+            logging.info("Tasmota Berry MCP gestartet, PID=%s, Gerät=%s:%s", self.mcp_process.pid, host, device_port)
+            self.after(500, self._refresh_mcp_server_state)
+        except OSError as exc:
+            self.mcp_process = None
+            logging.exception("Tasmota Berry MCP konnte nicht gestartet werden")
+            messagebox.showerror("MCP-Serverstart fehlgeschlagen", str(exc), parent=self)
+
+    def stop_mcp_server(self, silent=False):
+        process = self.mcp_process
+        if process and process.poll() is None:
+            try:
+                process.terminate()
+                logging.info("Tasmota Berry MCP beendet, PID=%s", process.pid)
+                self.mcp_status.set("stoppt…")
+            except OSError as exc:
+                logging.exception("Tasmota Berry MCP konnte nicht beendet werden")
+                if not silent:
+                    messagebox.showerror("MCP-Serverstopp fehlgeschlagen", str(exc), parent=self)
+        elif not silent:
+            self.mcp_status.set("gestoppt")
+
+    def _refresh_mcp_server_state(self):
+        if not self.winfo_exists():
+            return
+        process = self.mcp_process
+        if process and process.poll() is None:
+            self.mcp_status.set(f"läuft auf {MCP_SERVER_URL}")
+            self.mcp_start_button.configure(state="disabled")
+            self.mcp_stop_button.configure(state="normal")
+        else:
+            if process:
+                self.mcp_status.set(f"beendet (Code {process.returncode})")
+            else:
+                self.mcp_status.set("gestoppt")
+            self.mcp_start_button.configure(state="normal")
+            self.mcp_stop_button.configure(state="disabled")
+        self.after(1000, self._refresh_mcp_server_state)
+
+    def open_mcp_call_log(self):
+        if self.mcp_log_window and self.mcp_log_window.winfo_exists():
+            self.mcp_log_window.lift()
+            return
+        self.mcp_log_window = MCPCallLogWindow(self)
+
     def on_close(self):
+        self.stop_mcp_server(silent=True)
         self.disconnect_console()
         self.destroy()
 

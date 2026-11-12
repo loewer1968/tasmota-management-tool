@@ -11,7 +11,6 @@ requires-python = ">=3.10"
 license = "MIT"
 classifiers = [
   "Environment :: Win32 (MS Windows)",
-  "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
   "Topic :: Home Automation",
@@ -22,9 +21,11 @@ serial = ["pyserial>=3.5"]
 flash = ["esptool>=5"]
 backup = ["decode-config>=16"]
 all = ["pyserial>=3.5", "esptool>=5", "decode-config>=16"]
+mcp = ["mcp>=2,<3; python_version >= '3.11'"]
 
 [project.scripts]
 tasmota-management-tool = "tasmota_management_tool.__main__:main"
+tasmota-berry-mcp = "tasmota_management_tool.tasmota_mcp:main"
 
 [tool.setuptools.packages.find]
 include = ["tasmota_management_tool*"]
