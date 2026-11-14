@@ -46,7 +46,7 @@ def configure_logging():
 
 
 class MCPCallLogWindow(tk.Toplevel):
-    """Live view of privacy-conscious MCP tool-call events."""
+    """Live view of MCP requests and responses."""
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -55,6 +55,7 @@ class MCPCallLogWindow(tk.Toplevel):
         self.minsize(620, 320)
         self.log_path = MCP_CALL_LOG_PATH
         self.offset = 0
+        self.file_id = None
         self.follow_tail = tk.BooleanVar(value=True)
 
         toolbar = ttk.Frame(self, padding=8)
@@ -63,7 +64,7 @@ class MCPCallLogWindow(tk.Toplevel):
         ttk.Checkbutton(toolbar, text="Zum neuesten Eintrag springen", variable=self.follow_tail).pack(side="right")
         body = ttk.Frame(self, padding=(8, 0, 8, 8))
         body.pack(fill="both", expand=True)
-        self.output = tk.Text(body, wrap="none", font=("Consolas", 10), state="disabled")
+        self.output = tk.Text(body, wrap="word", font=("Consolas", 10), state="disabled")
         scroll_y = ttk.Scrollbar(body, orient="vertical", command=self.output.yview)
         scroll_x = ttk.Scrollbar(body, orient="horizontal", command=self.output.xview)
         self.output.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
@@ -92,6 +93,13 @@ class MCPCallLogWindow(tk.Toplevel):
             stamp = stamp.split("T", 1)[1].split("+", 1)[0]
         tool = event.get("tool", "MCP")
         phase = event.get("phase", "")
+        call_id = event.get("call_id", "")
+        if phase in ("request", "response"):
+            label = "Anfrage" if phase == "request" else "Antwort"
+            payload = event.get(phase)
+            duration = f" ({event['duration_ms']} ms)" if "duration_ms" in event else ""
+            return (f"{stamp}  {label} [{call_id}]{duration}\n"
+                    f"{json.dumps(payload, ensure_ascii=False, indent=2)}")
         if phase == "start":
             arguments = event.get("arguments", {})
             suffix = " " + json.dumps(arguments, ensure_ascii=False) if arguments else ""
@@ -99,14 +107,16 @@ class MCPCallLogWindow(tk.Toplevel):
         if phase == "done":
             return f"{stamp}  ✓ {tool} — {event.get('summary', 'abgeschlossen')} ({event.get('duration_ms', 0)} ms)"
         if phase == "error":
-            return f"{stamp}  ✗ {tool} — {event.get('error', 'Fehler')} ({event.get('duration_ms', 0)} ms)"
+            return f"{stamp}  Fehler [{call_id}] — {event.get('error', 'Fehler')} ({event.get('duration_ms', 0)} ms)"
         return json.dumps(event, ensure_ascii=False)
 
     def _load_recent(self):
         if not self.log_path.exists():
             return
         try:
-            size = self.log_path.stat().st_size
+            stat = self.log_path.stat()
+            size = stat.st_size
+            self.file_id = (stat.st_dev, stat.st_ino)
             start = max(0, size - 200_000)
             with self.log_path.open("rb") as source:
                 source.seek(start)
@@ -114,6 +124,8 @@ class MCPCallLogWindow(tk.Toplevel):
                     source.readline()
                 lines = source.readlines()
                 self.offset = source.tell()
+                if lines and not lines[-1].endswith(b"\n"):
+                    self.offset -= len(lines.pop())
             for raw in lines[-500:]:
                 try:
                     self._append(self._format_event(json.loads(raw.decode("utf-8"))))
@@ -127,20 +139,23 @@ class MCPCallLogWindow(tk.Toplevel):
             return
         try:
             if self.log_path.exists():
-                size = self.log_path.stat().st_size
-                if size < self.offset:
+                stat = self.log_path.stat()
+                file_id = (stat.st_dev, stat.st_ino)
+                if file_id != self.file_id or stat.st_size < self.offset:
                     self.offset = 0
+                    self.file_id = file_id
                 with self.log_path.open("rb") as source:
                     source.seek(self.offset)
-                    data = source.read()
-                    self.offset = source.tell()
-                for raw in data.splitlines():
-                    try:
-                        self._append(self._format_event(json.loads(raw.decode("utf-8"))))
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        continue
+                    while raw := source.readline():
+                        if not raw.endswith(b"\n"):
+                            break
+                        self.offset = source.tell()
+                        try:
+                            self._append(self._format_event(json.loads(raw.decode("utf-8"))))
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            self._append("Ungültiger Eintrag in der MCP-Logdatei.")
         except OSError:
-            pass
+            logging.exception("MCP-Logdatei konnte nicht gelesen werden")
         self.after(500, self._poll)
 
 

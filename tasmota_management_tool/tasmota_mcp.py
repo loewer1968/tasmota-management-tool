@@ -3,7 +3,6 @@
 import base64
 import argparse
 import http.client
-import inspect
 import json
 import mimetypes
 import os
@@ -13,9 +12,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
-from functools import wraps
 from pathlib import Path
-from threading import Lock, get_ident
+from threading import Lock
 
 from mcp.server import MCPServer
 
@@ -31,7 +29,7 @@ CALL_LOG_LOCK = Lock()
 
 
 def _write_call_event(event):
-    """Append one privacy-conscious MCP activity event for the manager GUI."""
+    """Append one MCP activity event for the manager GUI."""
     CALL_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
     with CALL_LOG_LOCK:
@@ -44,58 +42,50 @@ def _write_call_event(event):
             log_file.write(line)
 
 
-def _tool_arguments(function, args, kwargs):
-    bound = inspect.signature(function).bind_partial(*args, **kwargs)
-    result = {}
-    for key, value in bound.arguments.items():
-        if key in ("code",):
-            result["code_length"] = len(value) if isinstance(value, str) else None
-        elif isinstance(value, (str, int, float, bool)) or value is None:
-            result[key] = value
-        else:
-            result[key] = f"<{type(value).__name__}>"
-    return result
-
-
-def _logged_tool(function):
-    """Log tool start and outcome without storing Berry source or response bodies."""
-    @wraps(function)
-    def wrapper(*args, **kwargs):
-        tool_name = function.__name__
-        call_id = f"{time.time_ns()}-{get_ident()}"
-        arguments = _tool_arguments(function, args, kwargs)
-        started = time.monotonic()
-        timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
-        _write_call_event({"time": timestamp, "call_id": call_id, "phase": "start",
-                           "tool": tool_name, "arguments": arguments})
+def _redact_log_value(value):
+    if isinstance(value, dict):
+        return {
+            key: "[redacted]" if any(part in key.lower() for part in ("password", "passwd", "secret", "token"))
+            else _redact_log_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_log_value(item) for item in value]
+    if isinstance(value, str):
+        if client.password:
+            value = value.replace(client.password, "[redacted]")
         try:
-            result = function(*args, **kwargs)
-        except Exception as exc:
-            error = str(exc)
-            password = client.password if "client" in globals() else ""
-            if password:
-                error = error.replace(password, "[redacted]")
-            _write_call_event({"time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
-                               "call_id": call_id, "phase": "error", "tool": tool_name,
-                               "duration_ms": round((time.monotonic() - started) * 1000),
-                               "error": error[:400]})
-            raise
-        if isinstance(result, list):
-            summary = f"{len(result)} Einträge"
-        elif isinstance(result, str):
-            summary = f"{len(result)} Zeichen"
-        elif isinstance(result, dict) and "filename" in result:
-            summary = f"{result.get('filename')} ({result.get('bytes', 0)} Bytes, verifiziert={result.get('verified', False)})"
-        elif isinstance(result, dict):
-            summary = "Antwort empfangen"
-        else:
-            summary = "abgeschlossen"
+            parsed = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return value
+        if isinstance(parsed, (dict, list)):
+            return json.dumps(_redact_log_value(parsed), ensure_ascii=False)
+    return value
+
+
+async def _log_mcp_request(ctx, call_next):
+    call_id = str(time.time_ns())
+    started = time.monotonic()
+    request = {"method": ctx.method, "params": dict(ctx.params or {})}
+    if ctx.request_id is not None:
+        request["id"] = ctx.request_id
+    _write_call_event({"time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                       "call_id": call_id, "phase": "request",
+                       "request": _redact_log_value(request)})
+    try:
+        result = await call_next(ctx)
+    except Exception as exc:
         _write_call_event({"time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
-                           "call_id": call_id, "phase": "done", "tool": tool_name,
+                           "call_id": call_id, "phase": "error",
                            "duration_ms": round((time.monotonic() - started) * 1000),
-                           "summary": summary})
-        return result
-    return wrapper
+                           "error": _redact_log_value(str(exc))})
+        raise
+    response = result.model_dump(mode="json", by_alias=True, exclude_none=True) if hasattr(result, "model_dump") else result
+    _write_call_event({"time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                       "call_id": call_id, "phase": "response",
+                       "duration_ms": round((time.monotonic() - started) * 1000),
+                       "response": _redact_log_value(response)})
+    return result
 
 
 class TasmotaClient:
@@ -166,7 +156,7 @@ class TasmotaClient:
             return result
         if isinstance(payload, dict) and "UfsList" in payload:
             listing = payload["UfsList"]
-            if listing is None or listing == "" or listing == 0 or listing == {}:
+            if listing is None or listing == "" or listing == 0 or listing == {} or listing == "Done":
                 return []
         if isinstance(payload, dict):
             for value in payload.values():
@@ -189,7 +179,7 @@ class TasmotaClient:
 
 
 client = TasmotaClient()
-mcp = MCPServer("Tasmota Berry")
+mcp = MCPServer("Tasmota Berry", middleware=[_log_mcp_request])
 
 
 def main():
@@ -206,24 +196,21 @@ def main():
 
 
 @mcp.tool()
-@_logged_tool
 def device_status() -> dict:
     """Read the Tasmota device status (Status 0) from the configured device."""
     return client.command("Status 0")
 
 
 @mcp.tool()
-@_logged_tool
-def ufs_list() -> list[dict]:
-    """List files in Tasmota UFS. An empty UFS is returned as an empty list."""
-    listing = client._find_ufs_listing(client.command("UfsList"))
+def ufs_list(include_hidden: bool = False) -> list[dict]:
+    """List UFS files; set include_hidden to include dot-prefixed system files."""
+    listing = client._find_ufs_listing(client.command("UfsList2" if include_hidden else "UfsList"))
     if listing is None:
         raise RuntimeError("Tasmota lieferte keine UfsList-Antwort. Prüfe Firmware, Webserver-Zugang und UFS.")
     return listing
 
 
 @mcp.tool()
-@_logged_tool
 def ufs_read(filename: str) -> str:
     """Read a UTF-8 file from the configured Tasmota UFS."""
     content = client.read_device_file(filename)
@@ -234,7 +221,30 @@ def ufs_read(filename: str) -> str:
 
 
 @mcp.tool()
-@_logged_tool
+def ufs_read_base64(filename: str) -> dict:
+    """Read any UFS file as base64, including binary files."""
+    content = client.read_device_file(filename)
+    return {"filename": filename, "bytes": len(content),
+            "base64": base64.b64encode(content).decode("ascii")}
+
+
+@mcp.tool()
+def ufs_delete(filename: str, confirm: bool = False) -> dict:
+    """Delete one named UFS file and verify its removal. Requires confirm=true."""
+    filename = client._validate_filename(filename)
+    if not confirm:
+        raise ValueError("Datei nicht gelöscht. Bestätige das Löschen mit confirm=true.")
+    before = ufs_list(include_hidden=True)
+    if not any(item["name"] == filename for item in before):
+        raise ValueError(f"Datei nicht im UFS gefunden: {filename}")
+    path = "/ufsd?" + urllib.parse.urlencode({"delete": "/" + filename})
+    client._request(path)
+    if any(item["name"] == filename for item in ufs_list(include_hidden=True)):
+        raise RuntimeError(f"Datei nach dem Löschen noch im UFS vorhanden: {filename}")
+    return {"filename": filename, "deleted": True}
+
+
+@mcp.tool()
 def local_berry_files() -> list[dict]:
     """List uploadable files in the configured local Berry directory."""
     files = []
@@ -245,7 +255,6 @@ def local_berry_files() -> list[dict]:
 
 
 @mcp.tool()
-@_logged_tool
 def ufs_upload(local_filename: str, confirm_overwrite: bool = False) -> dict:
     """Upload one local file to UFS and read it back to verify. Requires confirm_overwrite=true."""
     filename = client._validate_filename(local_filename)
@@ -273,7 +282,6 @@ def ufs_upload(local_filename: str, confirm_overwrite: bool = False) -> dict:
 
 
 @mcp.tool()
-@_logged_tool
 def berry_run(code: str, confirm_execution: bool = False) -> dict:
     """Execute Berry code on the configured device using Tasmota's Br command. Requires confirm_execution=true."""
     if not confirm_execution:
@@ -284,7 +292,6 @@ def berry_run(code: str, confirm_execution: bool = False) -> dict:
 
 
 @mcp.tool()
-@_logged_tool
 def berry_load(filename: str, confirm_execution: bool = False) -> dict:
     """Load and run a Berry .be file already stored on UFS. Requires confirm_execution=true."""
     filename = client._validate_filename(filename)
@@ -296,7 +303,6 @@ def berry_load(filename: str, confirm_execution: bool = False) -> dict:
 
 
 @mcp.tool()
-@_logged_tool
 def console_read() -> str:
     """Read new lines from the Tasmota HTTP console since the previous call."""
     with client.console_lock:
@@ -313,7 +319,6 @@ def console_read() -> str:
 
 
 @mcp.tool()
-@_logged_tool
 def berry_restart(confirm: bool = False) -> dict:
     """Restart only the Berry VM; autoexec.be runs again. Requires confirm=true."""
     if not confirm:
@@ -322,7 +327,6 @@ def berry_restart(confirm: bool = False) -> dict:
 
 
 @mcp.tool()
-@_logged_tool
 def device_restart(confirm: bool = False) -> dict:
     """Restart the complete Tasmota device. Requires confirm=true."""
     if not confirm:

@@ -55,9 +55,19 @@ Den folgenden Block in die benutzerspezifische Codex-Konfiguration `~/.codex/con
 url = "http://127.0.0.1:8765/mcp"
 ```
 
-Im Manager auf dem Tab «Serielle Konsole» Host, HTTP-Port, Benutzer und Passwort für Tasmota eintragen. Danach «MCP starten» klicken; die Statuszeile zeigt den lokalen Endpunkt. Starte Codex nach dem MCP-Server, damit es sich direkt verbinden kann. «MCP stoppen» beendet den Dienst; beim Schließen des Managers wird er ebenfalls beendet. «MCP-Aufruflog…» öffnet das Live-Protokoll. Es speichert Toolnamen, Argument-Metadaten, Laufzeit und Ergebnisstatus; Berry-Quelltext und Antwortinhalte werden nicht protokolliert.
+Im Manager auf dem Tab «Serielle Konsole» Host, HTTP-Port, Benutzer und Passwort für Tasmota eintragen. Danach «MCP starten» klicken; die Statuszeile zeigt den lokalen Endpunkt. Starte Codex nach dem MCP-Server, damit es sich direkt verbinden kann. «MCP stoppen» beendet den Dienst; beim Schließen des Managers wird er ebenfalls beendet. «MCP-Aufruflog…» öffnet das Live-Protokoll mit MCP-Anfragen und -Antworten. Das lokale Log enthält auch Berry-Code und Dateiinhalte und kann sensible Daten enthalten. Das konfigurierte Web-Passwort und offensichtlich benannte Passwort-, Secret- und Token-Felder werden maskiert; eine vollständige Erkennung von Geheimnissen ist nicht gewährleistet.
+
+Für den Copilot-Agenten in VS Code kann der laufende Manager über eine `.mcp.json` im Arbeitsbereich eingebunden werden:
+
+```json
+{"mcpServers":{"tasmotaManager":{"type":"http","url":"http://127.0.0.1:8765/mcp","tools":["*"]}}}
+```
+
+Der Manager muss dafür laufen und sein MCP-Server gestartet sein. Nach dem Hinzufügen gegebenenfalls eine neue Copilot-Sitzung öffnen und die Tools freigeben.
 
 Der Server nutzt HTTP und sollte nur in einem vertrauenswürdigen LAN mit dem Tasmota-Webserver verwendet werden. `ufs_upload` kann eine gleichnamige Gerätedatei überschreiben; `berry_run` führt echten Code auf dem ESP32 aus. Beide Tools und Neustarts laufen nur mit gesetzter Bestätigung.
+
+`ufs_list` zeigt mit `include_hidden=true` auch versteckte Systemdateien. `ufs_read_base64` liest auch binäre UFS-Dateien. `ufs_delete` löscht nur eine explizit benannte Datei, erfordert `confirm=true` und prüft anschließend, ob sie entfernt wurde. Vor dem Löschen eine vollständige Sicherung erstellen; versteckte Einstellungsdateien nicht ohne ausdrückliche Bestätigung entfernen.
 
 Bei USB-Firmwareupdates ein zum Gerät passendes Factory-Image verwenden. Ein vollständiges Löschen des Flashs entfernt Geräteeinstellungen und Dateien.
 
