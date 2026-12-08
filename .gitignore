@@ -23,3 +23,11 @@ dist/
 
 # Local deployment copy may contain device-specific monitor targets.
 /lan-monitor-berry/
+
+# Archived local data and previous project copies.
+/zArchive/
+
+# Local Tasmota MCP profiles and inter-process config lock/temp files.
+/mcptsmota.conf
+/mcptsmota.conf.lock
+mcptsmota.conf.*.tmp

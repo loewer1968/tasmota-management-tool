@@ -20,8 +20,8 @@ classifiers = [
 serial = ["pyserial>=3.5"]
 flash = ["esptool>=5"]
 backup = ["decode-config>=16"]
-all = ["pyserial>=3.5", "esptool>=5", "decode-config>=16"]
-mcp = ["mcp>=2.3,<3; python_version >= '3.11'"]
+all = ["pyserial>=3.5", "esptool>=5", "decode-config>=16", "keyring>=25", "mcp>=2.3,<3; python_version >= '3.11'"]
+mcp = ["mcp>=2.3,<3; python_version >= '3.11'", "keyring>=25"]
 
 [project.scripts]
 tasmota-management-tool = "tasmota_management_tool.__main__:main"

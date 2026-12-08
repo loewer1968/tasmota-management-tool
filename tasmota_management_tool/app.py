@@ -15,18 +15,109 @@ import sysconfig
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .data import device_details, flatten
+from .data import device_details, device_network_details, flatten
+from .device_config import DeviceConfigStore
+from .device_config_view import DeviceConfigView
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-MCP_CALL_LOG_PATH = PROJECT_ROOT / "logs" / "tasmota_mcp_calls.jsonl"
+MCP_CALL_LOG_PATH = Path(os.environ.get("TASMOTA_MCP_LOG", PROJECT_ROOT / "logs" / "tasmota_mcp_calls.jsonl"))
 MCP_SERVER_URL = "http://127.0.0.1:8765/mcp"
+MCP_SERVER_LOG_PATH = PROJECT_ROOT / "logs" / "tasmota_mcp_server.log"
+
+
+class ConsoleLogView(ttk.Frame):
+    """Searchable console output; filtering never removes the underlying log."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.query = tk.StringVar()
+        self.regex = tk.BooleanVar(value=False)
+        self.mark = tk.BooleanVar(value=True)
+        self.filter = tk.BooleanVar(value=False)
+        self.autoscroll = tk.BooleanVar(value=True)
+        self.search_status = tk.StringVar()
+        self.pattern = None
+
+        toolbar = ttk.Frame(self)
+        toolbar.pack(fill="x", pady=(0, 5))
+        ttk.Label(toolbar, text="Suchen:").pack(side="left")
+        ttk.Entry(toolbar, textvariable=self.query, width=24).pack(side="left", fill="x", expand=True, padx=5)
+        ttk.Checkbutton(toolbar, text="Regex", variable=self.regex).pack(side="left")
+        ttk.Checkbutton(toolbar, text="Treffer markieren", variable=self.mark).pack(side="left", padx=(5, 0))
+        ttk.Checkbutton(toolbar, text="Nur Treffer", variable=self.filter).pack(side="left", padx=(5, 0))
+        ttk.Checkbutton(toolbar, text="Autoscroll", variable=self.autoscroll,
+                        command=self._scroll_if_enabled).pack(side="left", padx=(5, 0))
+        ttk.Label(self, textvariable=self.search_status, foreground="red").pack(anchor="w")
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+        self.text = tk.Text(body, wrap="none", font=("Consolas", 10), state="disabled")
+        scroll_y = ttk.Scrollbar(body, orient="vertical", command=self.text.yview)
+        scroll_x = ttk.Scrollbar(body, orient="horizontal", command=self.text.xview)
+        self.text.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        self.text.grid(row=0, column=0, sticky="nsew")
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x.grid(row=1, column=0, sticky="ew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.text.tag_configure("search_match", background="#ffe066", foreground="#000000")
+        self.text.tag_configure("search_hidden", elide=True)
+        for variable in (self.query, self.regex, self.mark, self.filter):
+            variable.trace_add("write", self._search_changed)
+
+    def _scroll_if_enabled(self):
+        if self.autoscroll.get():
+            self.text.see("end")
+
+    def _search_changed(self, *_):
+        query = self.query.get()
+        self.pattern = None
+        self.search_status.set("")
+        if query:
+            try:
+                self.pattern = re.compile(query if self.regex.get() else re.escape(query), re.IGNORECASE)
+            except re.error as exc:
+                self.search_status.set(f"Ungültiger regulärer Ausdruck: {exc}")
+        self._apply_search("1.0")
+        self._scroll_if_enabled()
+
+    def _apply_search(self, start):
+        self.text.tag_remove("search_match", start, "end")
+        self.text.tag_remove("search_hidden", start, "end")
+        if self.pattern is None:
+            return
+        first_line = int(self.text.index(start).split(".")[0])
+        content = self.text.get(start, "end-1c")
+        lines = content.split("\n")
+        for offset, value in enumerate(lines):
+            number = first_line + offset
+            matches = list(self.pattern.finditer(value))
+            line_start = f"{number}.0"
+            if self.filter.get() and not matches:
+                line_end = f"{number}.end+1c" if offset < len(lines) - 1 else f"{number}.end"
+                self.text.tag_add("search_hidden", line_start, line_end)
+            if self.mark.get():
+                for match in matches:
+                    if match.start() != match.end():
+                        self.text.tag_add("search_match", f"{line_start}+{match.start()}c",
+                                          f"{line_start}+{match.end()}c")
+
+    def append(self, text):
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        start = self.text.index("end-1c linestart")
+        self.text.configure(state="normal")
+        self.text.insert("end", text)
+        self._apply_search(start)
+        self._scroll_if_enabled()
+        self.text.configure(state="disabled")
 
 
 def configure_logging():
@@ -46,117 +137,206 @@ def configure_logging():
 
 
 class MCPCallLogWindow(tk.Toplevel):
-    """Live view of MCP requests and responses."""
+    """Live, expandable table for MCP calls and their send/receive data."""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.title("Tasmota MCP-Aufrufprotokoll")
-        self.geometry("900x520")
-        self.minsize(620, 320)
+        self.geometry("1120x620")
+        self.minsize(720, 360)
         self.log_path = MCP_CALL_LOG_PATH
         self.offset = 0
         self.file_id = None
+        self.calls = {}
         self.follow_tail = tk.BooleanVar(value=True)
+        try:
+            capture_raw = parent.device_store.get_settings()["capture_raw_data"]
+        except Exception:
+            capture_raw = False
+        self.capture_raw = tk.BooleanVar(value=capture_raw)
 
         toolbar = ttk.Frame(self, padding=8)
         toolbar.pack(fill="x")
-        ttk.Label(toolbar, text=f"Logdatei: {self.log_path}").pack(side="left", fill="x", expand=True)
-        ttk.Checkbutton(toolbar, text="Zum neuesten Eintrag springen", variable=self.follow_tail).pack(side="right")
+        ttk.Label(toolbar, text=f"MCP-Aufrufe: {self.log_path}").pack(side="left", fill="x", expand=True)
+        ttk.Checkbutton(toolbar, text="Raw-Daten mitschreiben", variable=self.capture_raw,
+                        command=self._save_raw_setting).pack(side="left", padx=8)
+        ttk.Checkbutton(toolbar, text="Zum neuesten Eintrag springen", variable=self.follow_tail).pack(side="left", padx=8)
+        ttk.Button(toolbar, text="Raw-Daten anzeigen…", command=self._show_selected_raw).pack(side="right")
+
         body = ttk.Frame(self, padding=(8, 0, 8, 8))
         body.pack(fill="both", expand=True)
-        self.output = tk.Text(body, wrap="word", font=("Consolas", 10), state="disabled")
-        scroll_y = ttk.Scrollbar(body, orient="vertical", command=self.output.yview)
-        scroll_x = ttk.Scrollbar(body, orient="horizontal", command=self.output.xview)
-        self.output.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
-        self.output.grid(row=0, column=0, sticky="nsew")
-        scroll_y.grid(row=0, column=1, sticky="ns")
-        scroll_x.grid(row=1, column=0, sticky="ew")
+        columns = ("time", "device", "tool", "status", "duration", "summary")
+        self.table = ttk.Treeview(body, columns=columns, show="tree headings")
+        self.table.heading("#0", text="Aufruf / Richtung")
+        for col, title in zip(columns, ("Zeit", "Gerät", "Tool", "Status", "Dauer", "Send / Receive-Info")):
+            self.table.heading(col, text=title)
+        self.table.column("#0", width=170, anchor="w")
+        self.table.column("time", width=90, anchor="w")
+        self.table.column("device", width=150, anchor="w")
+        self.table.column("tool", width=150, anchor="w")
+        self.table.column("status", width=100, anchor="center")
+        self.table.column("duration", width=75, anchor="e")
+        self.table.column("summary", width=420, anchor="w")
+        yscroll = ttk.Scrollbar(body, orient="vertical", command=self.table.yview)
+        xscroll = ttk.Scrollbar(body, orient="horizontal", command=self.table.xview)
+        self.table.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.table.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
         body.rowconfigure(0, weight=1)
         body.columnconfigure(0, weight=1)
         self._load_recent()
-        self.after(300, self._poll)
-
-    def _append(self, text):
-        self.output.configure(state="normal")
-        self.output.insert("end", text + "\n")
-        # Keep the view bounded even when the MCP server runs for a long time.
-        if int(self.output.index("end-1c").split(".")[0]) > 4000:
-            self.output.delete("1.0", "1000.0")
-        if self.follow_tail.get():
-            self.output.see("end")
-        self.output.configure(state="disabled")
+        self.after(400, self._poll)
 
     @staticmethod
-    def _format_event(event):
+    def _clock(event):
         stamp = event.get("time", "")
-        if "T" in stamp:
-            stamp = stamp.split("T", 1)[1].split("+", 1)[0]
-        tool = event.get("tool", "MCP")
-        phase = event.get("phase", "")
-        call_id = event.get("call_id", "")
-        if phase in ("request", "response"):
-            label = "Anfrage" if phase == "request" else "Antwort"
-            payload = event.get(phase)
-            duration = f" ({event['duration_ms']} ms)" if "duration_ms" in event else ""
-            return (f"{stamp}  {label} [{call_id}]{duration}\n"
-                    f"{json.dumps(payload, ensure_ascii=False, indent=2)}")
-        if phase == "start":
-            arguments = event.get("arguments", {})
-            suffix = " " + json.dumps(arguments, ensure_ascii=False) if arguments else ""
-            return f"{stamp}  → {tool}{suffix}"
-        if phase == "done":
-            return f"{stamp}  ✓ {tool} — {event.get('summary', 'abgeschlossen')} ({event.get('duration_ms', 0)} ms)"
-        if phase == "error":
-            return f"{stamp}  Fehler [{call_id}] — {event.get('error', 'Fehler')} ({event.get('duration_ms', 0)} ms)"
-        return json.dumps(event, ensure_ascii=False)
+        return stamp.split("T", 1)[1].split("+", 1)[0] if "T" in stamp else stamp
 
-    def _load_recent(self):
-        if not self.log_path.exists():
+    def _save_raw_setting(self):
+        if self.capture_raw.get() and not messagebox.askyesno(
+                "Raw-Aufzeichnung aktivieren?",
+                "MCP-Argumente und Ergebnisse können Berry-Code oder Geräteinhalte enthalten. "
+                "Passwörter werden redigiert, andere Nutzdaten werden begrenzt im lokalen Log gespeichert. "
+                "Raw-Aufzeichnung einschalten?", parent=self):
+            self.capture_raw.set(False)
             return
         try:
-            stat = self.log_path.stat()
-            size = stat.st_size
-            self.file_id = (stat.st_dev, stat.st_ino)
-            start = max(0, size - 200_000)
-            with self.log_path.open("rb") as source:
-                source.seek(start)
-                if start:
-                    source.readline()
-                lines = source.readlines()
-                self.offset = source.tell()
-                if lines and not lines[-1].endswith(b"\n"):
-                    self.offset -= len(lines.pop())
-            for raw in lines[-500:]:
-                try:
-                    self._append(self._format_event(json.loads(raw.decode("utf-8"))))
-                except (json.JSONDecodeError, UnicodeDecodeError):
+            self.master.device_store.set_capture_raw_data(self.capture_raw.get())
+        except Exception as exc:
+            messagebox.showerror("Protokolleinstellung", str(exc), parent=self)
+            self.capture_raw.set(False)
+
+    def _ingest(self, event):
+        call_id = event.get("call_id")
+        if not call_id:
+            return False
+        call = self.calls.setdefault(call_id, {"events": {}, "open": False})
+        call["events"][event.get("phase", "unknown")] = event
+        if len(self.calls) > 500:
+            self.calls.pop(next(iter(self.calls)))
+        return True
+
+    def _render(self):
+        opened = {iid for iid in self.table.get_children("") if self.table.item(iid, "open")}
+        selected = self.table.selection()
+        selected = selected[0] if selected else None
+        for item in self.table.get_children(""):
+            self.table.delete(item)
+        for call_id, call in self.calls.items():
+            events = call["events"]
+            start = events.get("start", {})
+            done = events.get("done", {})
+            error = events.get("error", {})
+            final = error or done
+            device = start.get("device_name") or start.get("device_id") or "—"
+            status = "Fehler" if error else ("Erfolgreich" if done else "läuft")
+            summary = final.get("summary", "Aufruf gestartet")
+            iid = "call:" + call_id
+            self.table.insert("", "end", iid=iid, text="MCP-Aufruf", open=iid in opened,
+                              values=(self._clock(start), device, start.get("tool", ""), status,
+                                      f"{final.get('duration_ms', '')} ms" if final else "", summary))
+            for phase, title in (("send", "Senden →"), ("receive", "← Empfangen")):
+                detail = events.get(phase)
+                if detail is None:
                     continue
+                child_iid = f"{iid}:{phase}"
+                self.table.insert(iid, "end", iid=child_iid, text=title,
+                                  values=(self._clock(detail), detail.get("device_name") or device,
+                                          detail.get("tool", ""), "Raw verfügbar" if detail.get("raw_available") else "Kurzinfo",
+                                          "", detail.get("summary", "")))
+        if selected and self.table.exists(selected):
+            self.table.selection_set(selected)
+        if self.follow_tail.get():
+            children = self.table.get_children("")
+            if children:
+                self.table.see(children[-1])
+
+    def _show_selected_raw(self):
+        selection = self.table.selection()
+        if not selection or ":" not in selection[0]:
+            messagebox.showinfo("MCP-Rohdaten", "Klappe einen Aufruf auf und wähle die Senden- oder Empfangen-Zeile aus.", parent=self)
+            return
+        _parent, phase = selection[0].rsplit(":", 1)
+        call_id = selection[0].split(":", 2)[1]
+        event = self.calls.get(call_id, {}).get("events", {}).get(phase, {})
+        raw = event.get("raw")
+        if raw is None:
+            messagebox.showinfo("MCP-Rohdaten", "Für diesen Eintrag sind keine Raw-Daten gespeichert. Aktiviere «Raw-Daten mitschreiben» für künftige Aufrufe.", parent=self)
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title(f"MCP-Raw-Daten — {phase}")
+        dialog.geometry("850x500")
+        text = tk.Text(dialog, wrap="none", font=("Consolas", 10))
+        text.insert("1.0", raw + ("\n\n[gekürzt]" if event.get("raw_truncated") else ""))
+        scroll_y = ttk.Scrollbar(dialog, orient="vertical", command=text.yview)
+        scroll_x = ttk.Scrollbar(dialog, orient="horizontal", command=text.xview)
+        text.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        text.grid(row=0, column=0, sticky="nsew", padx=(8, 0), pady=8)
+        scroll_y.grid(row=0, column=1, sticky="ns", pady=8)
+        scroll_x.grid(row=1, column=0, sticky="ew", padx=(8, 0))
+        buttons = ttk.Frame(dialog)
+        buttons.grid(row=2, column=0, columnspan=2, sticky="e", padx=8, pady=8)
+        ttk.Button(buttons, text="Alles markieren", command=lambda: (text.tag_add("sel", "1.0", "end"), text.focus_set())).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Kopieren", command=lambda: self._copy_raw(text)).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Schließen", command=dialog.destroy).pack(side="left", padx=4)
+        dialog.rowconfigure(0, weight=1)
+        dialog.columnconfigure(0, weight=1)
+
+    @staticmethod
+    def _copy_raw(widget):
+        try:
+            value = widget.get("sel.first", "sel.last")
+        except tk.TclError:
+            value = widget.get("1.0", "end-1c")
+        widget.clipboard_clear()
+        widget.clipboard_append(value)
+
+    def _read_new_events(self, start=0):
+        if not self.log_path.exists():
+            return
+        with self.log_path.open("rb") as source:
+            source.seek(start)
+            data = source.read()
+        complete = data.rfind(b"\n") + 1
+        self.offset = start + complete
+        for raw in data[:complete].splitlines():
+            try:
+                self._ingest(json.loads(raw.decode("utf-8")))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+        self._render()
+
+    def _load_recent(self):
+        try:
+            stat = self.log_path.stat() if self.log_path.exists() else None
+            size = stat.st_size if stat else 0
+            self.file_id = (stat.st_dev, stat.st_ino) if stat else None
+            start = max(0, size - 500_000)
+            if start:
+                with self.log_path.open("rb") as source:
+                    source.seek(start)
+                    source.readline()
+                    start = source.tell()
+            self._read_new_events(start)
         except OSError:
-            self._append("Logdatei konnte nicht gelesen werden.")
+            return
 
     def _poll(self):
         if not self.winfo_exists():
             return
         try:
-            if self.log_path.exists():
-                stat = self.log_path.stat()
-                file_id = (stat.st_dev, stat.st_ino)
-                if file_id != self.file_id or stat.st_size < self.offset:
-                    self.offset = 0
-                    self.file_id = file_id
-                with self.log_path.open("rb") as source:
-                    source.seek(self.offset)
-                    while raw := source.readline():
-                        if not raw.endswith(b"\n"):
-                            break
-                        self.offset = source.tell()
-                        try:
-                            self._append(self._format_event(json.loads(raw.decode("utf-8"))))
-                        except (json.JSONDecodeError, UnicodeDecodeError):
-                            self._append("Ungültiger Eintrag in der MCP-Logdatei.")
+            stat = self.log_path.stat() if self.log_path.exists() else None
+            size = stat.st_size if stat else 0
+            file_id = (stat.st_dev, stat.st_ino) if stat else None
+            if file_id != self.file_id or size < self.offset:
+                self.offset = 0
+                self.calls.clear()
+                self.file_id = file_id
+            self._read_new_events(self.offset)
         except OSError:
-            logging.exception("MCP-Logdatei konnte nicht gelesen werden")
-        self.after(500, self._poll)
+            pass
+        self.after(400, self._poll)
 
 
 class ManagementToolApp(tk.Tk):
@@ -169,7 +349,9 @@ class ManagementToolApp(tk.Tk):
         self.pin_rows = []
         self.path = None
         self.mcp_process = None
+        self._mcp_failure_reported_pid = None
         self.mcp_log_window = None
+        self.device_store = DeviceConfigStore()
         self._build()
 
     def _build(self):
@@ -184,7 +366,7 @@ class ManagementToolApp(tk.Tk):
         ttk.Entry(bar, textvariable=self.query, width=30).pack(side="left", fill="x", expand=True)
         mcp_bar = ttk.Frame(self, padding=(10, 0, 10, 6))
         mcp_bar.pack(fill="x")
-        ttk.Label(mcp_bar, text="Berry-MCP:").pack(side="left")
+        ttk.Label(mcp_bar, text="Tasmota MCP:").pack(side="left")
         self.mcp_status = tk.StringVar(value="gestoppt")
         ttk.Label(mcp_bar, textvariable=self.mcp_status).pack(side="left", padx=(5, 12))
         self.mcp_start_button = ttk.Button(mcp_bar, text="MCP starten", command=self.start_mcp_server)
@@ -197,6 +379,10 @@ class ManagementToolApp(tk.Tk):
         notebook = ttk.Notebook(self)
         self.notebook = notebook
         notebook.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+        devices_frame = DeviceConfigView(notebook, self.device_store, PROJECT_ROOT)
+        notebook.add(devices_frame, text="Tasmota-Geräte")
+        self.devices_frame = devices_frame
 
         device_frame = ttk.Frame(notebook, padding=10)
         notebook.add(device_frame, text="Gerät & Pinbelegung")
@@ -344,31 +530,44 @@ class ManagementToolApp(tk.Tk):
         ttk.Entry(console_frame, textvariable=self.console_password_var, width=16, show="*").grid(row=2, column=3, sticky="w", pady=(5, 0))
         self.console_tcp_connect_button = ttk.Button(console_frame, text="TCP verbinden", command=self.connect_tcp_console)
         self.console_tcp_connect_button.grid(row=2, column=4, columnspan=2, padx=(8, 4), pady=(5, 0))
+        device_info_frame = ttk.LabelFrame(console_frame, text="Geräteidentität des aktuellen Hosts", padding=5)
+        device_info_frame.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(8, 5))
+        device_info_toolbar = ttk.Frame(device_info_frame)
+        device_info_toolbar.pack(fill="x", pady=(0, 4))
+        self.device_info_button = ttk.Button(device_info_toolbar, text="Geräteinfo aktualisieren",
+                                             command=self.refresh_device_info)
+        self.device_info_button.pack(side="left")
+        self.device_info_status = tk.StringVar(value="Noch nicht abgefragt")
+        ttk.Label(device_info_toolbar, textvariable=self.device_info_status).pack(side="left", padx=8)
+        device_info_columns = ("esp_chip_id", "wlan_mac", "ethernet_mac", "wlan_ip", "ethernet_ip")
+        self.device_info_tree = ttk.Treeview(device_info_frame, columns=device_info_columns,
+                                             show="headings", height=1)
+        for column, heading, width in (
+                ("esp_chip_id", "ESP Chip ID", 100),
+                ("wlan_mac", "WLAN MAC", 150),
+                ("ethernet_mac", "Ethernet MAC", 150),
+                ("wlan_ip", "WLAN-IP", 130),
+                ("ethernet_ip", "Ethernet-IP", 130)):
+            self.device_info_tree.heading(column, text=heading)
+            self.device_info_tree.column(column, width=width, minwidth=80, anchor="w")
+        self.device_info_tree.pack(fill="x", expand=True)
         ttk.Label(console_frame, text=("Netzwerk-Konsole über Tasmota-Webserver (HTTP über TCP); Webserver muss erreichbar sein. "
                                        "Derzeit HTTP; Webserver-Port eintragen."),
-                  wraplength=1000).grid(row=3, column=0, columnspan=6, sticky="w", pady=(8, 5))
+                  wraplength=1000).grid(row=4, column=0, columnspan=6, sticky="w", pady=(0, 5))
         ttk.Label(console_frame, text=("Serielle Tasmota-Konsole (Standard: 115200 Baud). "
                                        "Nur mit Niederspannungsversorgung verbinden; nicht an netzbetriebenen Geräten."),
-                  wraplength=1000).grid(row=4, column=0, columnspan=6, sticky="w", pady=(0, 5))
-        console_log_frame = ttk.Frame(console_frame)
-        console_log_frame.grid(row=5, column=0, columnspan=6, sticky="nsew")
-        self.console_output = tk.Text(console_log_frame, wrap="none", font=("Consolas", 10), state="disabled")
-        console_scroll_y = ttk.Scrollbar(console_log_frame, orient="vertical", command=self.console_output.yview)
-        console_scroll_x = ttk.Scrollbar(console_log_frame, orient="horizontal", command=self.console_output.xview)
-        self.console_output.configure(yscrollcommand=console_scroll_y.set, xscrollcommand=console_scroll_x.set)
-        self.console_output.grid(row=0, column=0, sticky="nsew")
-        console_scroll_y.grid(row=0, column=1, sticky="ns")
-        console_scroll_x.grid(row=1, column=0, sticky="ew")
-        console_log_frame.rowconfigure(0, weight=1)
-        console_log_frame.columnconfigure(0, weight=1)
+                  wraplength=1000).grid(row=5, column=0, columnspan=6, sticky="w", pady=(0, 5))
+        self.console_log_view = ConsoleLogView(console_frame)
+        self.console_log_view.grid(row=6, column=0, columnspan=6, sticky="nsew")
+        self.console_output = self.console_log_view.text
         self.console_output.bind("<ButtonRelease-1>", self._copy_selection_after_release)
         self.console_output.bind("<Control-c>", self._copy_selection)
         self.console_output.bind("<Control-C>", self._copy_selection)
         self.console_output.bind("<Control-Insert>", self._copy_selection)
-        ttk.Label(console_frame, text="Befehl:").grid(row=6, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(console_frame, text="Befehl:").grid(row=7, column=0, sticky="w", pady=(8, 0))
         self.console_command = tk.StringVar()
         self.console_command_entry = ttk.Entry(console_frame, textvariable=self.console_command)
-        self.console_command_entry.grid(row=6, column=1, columnspan=4, sticky="ew", pady=(8, 0))
+        self.console_command_entry.grid(row=7, column=1, columnspan=4, sticky="ew", pady=(8, 0))
         self.console_command_entry.bind("<Return>", self.send_console_command)
         self.console_command_entry.bind("<Control-r>", self._history_reverse_search)
         self.console_command_entry.bind("<KeyPress>", self._history_search_key)
@@ -379,11 +578,11 @@ class ManagementToolApp(tk.Tk):
         self.console_command_entry.bind("<Control-C>", self._copy_selection)
         self.console_command_entry.bind("<Control-Insert>", self._copy_selection)
         self.console_send_button = ttk.Button(console_frame, text="Senden", command=self.send_console_command, state="disabled")
-        self.console_send_button.grid(row=6, column=5, sticky="e", padx=(6, 0), pady=(8, 0))
+        self.console_send_button.grid(row=7, column=5, sticky="e", padx=(6, 0), pady=(8, 0))
         self.history_status = ttk.Label(console_frame, text="Befehlsverlauf: Strg+R zum Rückwärtssuchen")
-        self.history_status.grid(row=7, column=1, columnspan=5, sticky="w", pady=(3, 0))
+        self.history_status.grid(row=8, column=1, columnspan=5, sticky="w", pady=(3, 0))
         console_frame.columnconfigure(1, weight=1)
-        console_frame.rowconfigure(5, weight=1)
+        console_frame.rowconfigure(6, weight=1)
         self.history_path = str(PROJECT_ROOT / "command.hist")
         self.command_history = self._load_command_history()
         self.history_search_active = False
@@ -397,8 +596,10 @@ class ManagementToolApp(tk.Tk):
         self.console_stop = None
         self.console_reader = None
         self.console_tcp_connected = False
-        self.console_log_index = 0
+        self.console_connection = None
+        self.device_info_queue = queue.Queue()
         self.after(100, self._drain_console_queue)
+        self.after(100, self._drain_device_info_queue)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.refresh_ports()
         self.after(500, self._refresh_mcp_server_state)
@@ -535,22 +736,68 @@ class ManagementToolApp(tk.Tk):
         self.console_disconnect_button.configure(state="normal")
         self.console_send_button.configure(state="normal")
         self._append_console(f"\n--- Verbunden: {port}, {baud} Baud ---\n")
-        self.console_reader = threading.Thread(target=self._read_console, daemon=True)
+        self.console_reader = threading.Thread(target=self._read_console,
+                                               args=(self.console_stop, self.console_serial), daemon=True)
         self.console_reader.start()
 
-    def _network_console_url(self, args, endpoint="cs"):
+    def _network_console_settings(self):
         host = self.console_host_var.get().strip()
         port = int(self.console_http_port_var.get().strip())
         if not host:
             raise ValueError("Bitte eine IP-Adresse oder einen DNS-Namen eingeben.")
         if not 1 <= port <= 65535:
             raise ValueError("Der HTTP-Port muss zwischen 1 und 65535 liegen.")
+        return host, port, self.console_user_var.get().strip(), self.console_password_var.get()
+
+    def refresh_device_info(self):
+        try:
+            connection = self._network_console_settings()
+        except ValueError as exc:
+            messagebox.showerror("Geräteinfo", str(exc), parent=self)
+            return
+        for item in self.device_info_tree.get_children():
+            self.device_info_tree.delete(item)
+        self.device_info_status.set(f"Frage {connection[0]} ab …")
+        self.device_info_button.configure(state="disabled")
+        threading.Thread(target=self._fetch_device_info, args=(connection,), daemon=True).start()
+
+    def _fetch_device_info(self, connection):
+        try:
+            url, referer = self._network_console_url({"cmnd": "Status 0"}, "cm", connection)
+            request = urllib.request.Request(url, headers={"Referer": referer})
+            with urllib.request.urlopen(request, timeout=8) as response:
+                payload = json.loads(response.read().decode("utf-8", errors="replace"))
+            details = device_network_details(payload)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            self.device_info_queue.put(("error", str(exc)))
+        else:
+            self.device_info_queue.put(("success", details))
+
+    def _drain_device_info_queue(self):
+        try:
+            while True:
+                kind, payload = self.device_info_queue.get_nowait()
+                self.device_info_button.configure(state="normal")
+                if kind == "error":
+                    logging.error("Geräteinfo konnte nicht geladen werden: %s", payload)
+                    self.device_info_status.set(f"Fehler: {payload}")
+                else:
+                    self.device_info_tree.insert(
+                        "", "end", iid=payload["esp_chip_id"],
+                        values=tuple(payload[column] for column in
+                                     ("esp_chip_id", "wlan_mac", "ethernet_mac", "wlan_ip", "ethernet_ip")))
+                    self.device_info_status.set(f"Chip-ID {payload['esp_chip_id']} — abgefragt")
+        except queue.Empty:
+            pass
+        self.after(100, self._drain_device_info_queue)
+
+    @staticmethod
+    def _network_console_url(args, endpoint, connection):
+        host, port, username, password = connection
         referer_host = host.strip("[]")
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"  # IPv6 literals need brackets in an HTTP URL.
         query = dict(args)
-        username = self.console_user_var.get().strip()
-        password = self.console_password_var.get()
         if password:
             query["user"] = username
             query["password"] = password
@@ -565,70 +812,91 @@ class ManagementToolApp(tk.Tk):
             messagebox.showinfo("Flashvorgang läuft", "Während des Flashens ist der COM-Port belegt.")
             return
         try:
-            # Validate host and port before starting the background poller.
-            self._network_console_url({"c2": "0"})
+            connection = self._network_console_settings()
         except ValueError as exc:
             messagebox.showerror("TCP-Verbindung", str(exc))
             return
         self.disconnect_console()
         self.console_stop = threading.Event()
+        self.console_connection = connection
         self.console_tcp_connected = True
-        self.console_log_index = 0
         self.console_connect_button.configure(state="disabled")
         self.console_tcp_connect_button.configure(state="disabled")
         self.console_disconnect_button.configure(state="normal")
         self.console_send_button.configure(state="normal")
         self._append_console(f"\n--- Verbinde mit Tasmota-Webkonsole: {self.console_host_var.get().strip()}:{self.console_http_port_var.get().strip()} ---\n")
-        self.console_reader = threading.Thread(target=self._poll_tcp_console, daemon=True)
+        self.console_reader = threading.Thread(target=self._poll_tcp_console,
+                                               args=(self.console_stop, connection), daemon=True)
         self.console_reader.start()
 
-    def _poll_tcp_console(self):
-        while self.console_stop and not self.console_stop.is_set():
+    def _poll_tcp_console(self, stop, connection):
+        index = 0
+        retry_delay = 1
+        reconnecting = False
+        while not stop.is_set():
             try:
-                url, referer = self._network_console_url({"c2": str(self.console_log_index)})
+                url, referer = self._network_console_url({"c2": str(index)}, "cs", connection)
                 request = urllib.request.Request(url, headers={"Referer": referer})
                 with urllib.request.urlopen(request, timeout=5) as response:
                     body = response.read().decode("utf-8", errors="replace")
                 fields = body.split("}1")
                 if len(fields) >= 3:
                     try:
-                        self.console_log_index = int(fields[0])
+                        index = int(fields[0])
                     except ValueError:
                         pass
+                    if reconnecting:
+                        self.console_queue.put((stop, "data", "\n--- Verbindung wiederhergestellt ---\n"))
+                    reconnecting = False
+                    retry_delay = 1
                     lines = "\n".join(part for part in fields[2:] if part.strip())
                     if lines:
-                        self.console_queue.put(("data", lines + "\n"))
+                        self.console_queue.put((stop, "data", lines + "\n"))
                 elif body.strip():
-                    self.console_queue.put(("error", f"Unerwartete Antwort vom Gerät: {body[:300]}"))
+                    self.console_queue.put((stop, "error", f"Unerwartete Antwort vom Gerät: {body[:300]}"))
                     break
-            except Exception as exc:
-                if self.console_stop and not self.console_stop.is_set():
-                    self.console_queue.put(("error", str(exc)))
+            except urllib.error.HTTPError as exc:
+                if not stop.is_set():
+                    self.console_queue.put((stop, "error", str(exc)))
                 break
-            self.console_stop.wait(1.5)
-        self.console_queue.put(("closed", None))
+            except (urllib.error.URLError, OSError) as exc:
+                if stop.is_set():
+                    break
+                self.console_queue.put((stop, "data",
+                                        f"\nVerbindung unterbrochen: {exc}. Neuer Versuch in {retry_delay} s.\n"))
+                reconnecting = True
+                if stop.wait(retry_delay):
+                    break
+                retry_delay = min(retry_delay * 2, 15)
+                continue
+            except Exception as exc:
+                if not stop.is_set():
+                    self.console_queue.put((stop, "error", str(exc)))
+                break
+            stop.wait(1.5)
+        self.console_queue.put((stop, "closed", None))
 
-    def _send_tcp_console_command(self, command):
+    def _send_tcp_console_command(self, command, stop, connection):
         try:
-            url, referer = self._network_console_url({"cmnd": command}, endpoint="cm")
+            url, referer = self._network_console_url({"cmnd": command}, "cm", connection)
             request = urllib.request.Request(url, headers={"Referer": referer})
             with urllib.request.urlopen(request, timeout=8) as response:
                 body = response.read().decode("utf-8", errors="replace")
-            self.console_queue.put(("data", f"HTTP-Antwort: {body.strip()}\n"))
+            self.console_queue.put((stop, "data", f"HTTP-Antwort: {body.strip()}\n"))
         except Exception as exc:
-            self.console_queue.put(("error", str(exc)))
+            self.console_queue.put((stop, "data", f"\nBefehl fehlgeschlagen: {exc}\n"))
 
-    def _read_console(self):
-        while self.console_stop and not self.console_stop.is_set():
+    def _read_console(self, stop, serial_port):
+        while not stop.is_set():
             try:
-                chunk = self.console_serial.read(256)
+                chunk = serial_port.read(256)
                 if chunk:
-                    self.console_queue.put(("data", chunk.decode("utf-8", errors="replace")))
+                    self.console_queue.put((stop, "data", chunk.decode("utf-8", errors="replace")))
             except Exception as exc:
-                if self.console_stop and not self.console_stop.is_set():
-                    self.console_queue.put(("error", str(exc)))
+                if not stop.is_set():
+                    self.console_queue.put((stop, "error", str(exc)))
                 break
-        self.console_queue.put(("closed", None))
+        self.console_queue.put((stop, "closed", None))
 
     def send_console_command(self, _event=None):
         if self.history_search_active:
@@ -644,7 +912,8 @@ class ManagementToolApp(tk.Tk):
             self.history_draft = ""
             self._append_console(f"\n> {command}\n")
             self.console_command.set("")
-            threading.Thread(target=self._send_tcp_console_command, args=(command,), daemon=True).start()
+            threading.Thread(target=self._send_tcp_console_command,
+                             args=(command, self.console_stop, self.console_connection), daemon=True).start()
             return "break"
         if not self.console_serial or not self.console_serial.is_open:
             return "break"
@@ -787,6 +1056,7 @@ class ManagementToolApp(tk.Tk):
     def disconnect_console(self):
         if self.console_stop:
             self.console_stop.set()
+        self.console_stop = None
         if self.console_serial:
             try:
                 self.console_serial.close()
@@ -794,28 +1064,28 @@ class ManagementToolApp(tk.Tk):
                 pass
         self.console_serial = None
         self.console_tcp_connected = False
+        self.console_connection = None
         self.console_connect_button.configure(state="normal")
         self.console_tcp_connect_button.configure(state="normal")
         self.console_disconnect_button.configure(state="disabled")
         self.console_send_button.configure(state="disabled")
 
     def _append_console(self, text):
-        self.console_output.configure(state="normal")
-        self.console_output.insert("end", text.replace("\r\n", "\n").replace("\r", "\n"))
-        self.console_output.see("end")
-        self.console_output.configure(state="disabled")
+        self.console_log_view.append(text)
 
     def _drain_console_queue(self):
         try:
             while True:
-                kind, payload = self.console_queue.get_nowait()
+                session, kind, payload = self.console_queue.get_nowait()
+                if session is not self.console_stop:
+                    continue
                 if kind == "data":
                     self._append_console(payload)
                 elif kind == "error":
                     self._append_console(f"\nVerbindungsfehler: {payload}\n")
                     self.disconnect_console()
-                elif kind == "closed" and self.console_serial is None:
-                    pass
+                elif kind == "closed":
+                    self.disconnect_console()
         except queue.Empty:
             pass
         self.after(100, self._drain_console_queue)
@@ -824,45 +1094,26 @@ class ManagementToolApp(tk.Tk):
         if self.mcp_process and self.mcp_process.poll() is None:
             self.mcp_status.set(f"läuft auf {MCP_SERVER_URL}")
             return
-        host = self.console_host_var.get().strip()
-        if not host:
-            messagebox.showerror("Tasmota-Host fehlt", "Trage zuerst auf dem Tab «Serielle Konsole» den TCP/IP-Host oder die IP ein.", parent=self)
-            self.notebook.select(self.console_frame)
-            return
-        try:
-            device_port = int(self.console_http_port_var.get().strip())
-            if not 1 <= device_port <= 65535:
-                raise ValueError
-        except ValueError:
-            messagebox.showerror("Ungültiger HTTP-Port", "Der Tasmota-HTTP-Port muss zwischen 1 und 65535 liegen.", parent=self)
-            self.notebook.select(self.console_frame)
-            return
-
         env = os.environ.copy()
         env.update({
-            "TASMOTA_HOST": host,
-            "TASMOTA_PORT": str(device_port),
-            "TASMOTA_USERNAME": self.console_user_var.get().strip() or "admin",
-            "TASMOTA_PASSWORD": self.console_password_var.get(),
-            "TASMOTA_BERRY_DIR": str(PROJECT_ROOT / "lan-monitor-berry"),
+            "TASMOTA_MCP_CONFIG": str(self.device_store.path),
             "TASMOTA_MCP_LOG": str(MCP_CALL_LOG_PATH),
         })
         venv_python = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
         python_exe = str(venv_python if venv_python.is_file() else Path(sys.executable))
-        server_script = PROJECT_ROOT / "tasmota_management_tool" / "tasmota_mcp.py"
-        command = [python_exe, str(server_script), "--transport", "streamable-http",
+        command = [python_exe, "-m", "tasmota_management_tool.tasmota_mcp", "--transport", "streamable-http",
                    "--host", "127.0.0.1", "--port", "8765"]
-        server_log = PROJECT_ROOT / "logs" / "tasmota_mcp_server.log"
         try:
-            server_log.parent.mkdir(parents=True, exist_ok=True)
-            with server_log.open("a", encoding="utf-8") as output:
+            MCP_SERVER_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with MCP_SERVER_LOG_PATH.open("a", encoding="utf-8") as output:
                 self.mcp_process = subprocess.Popen(
                     command, cwd=str(PROJECT_ROOT), env=env,
                     stdout=output, stderr=output,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             self.mcp_status.set("starte…")
-            logging.info("Tasmota Berry MCP gestartet, PID=%s, Gerät=%s:%s", self.mcp_process.pid, host, device_port)
+            logging.info("Tasmota Multi-Device MCP gestartet, PID=%s, Konfiguration=%s",
+                         self.mcp_process.pid, self.device_store.path)
             self.after(500, self._refresh_mcp_server_state)
         except OSError as exc:
             self.mcp_process = None
@@ -894,6 +1145,22 @@ class ManagementToolApp(tk.Tk):
         else:
             if process:
                 self.mcp_status.set(f"beendet (Code {process.returncode})")
+                if process.returncode and self._mcp_failure_reported_pid != process.pid:
+                    self._mcp_failure_reported_pid = process.pid
+                    try:
+                        with MCP_SERVER_LOG_PATH.open("r", encoding="utf-8", errors="replace") as log_file:
+                            details = "".join(log_file.readlines()[-18:]).strip()
+                    except OSError as exc:
+                        details = f"Server-Log konnte nicht gelesen werden: {exc}"
+                    install_command = f'"{sys.executable}" -m pip install -e "[mcp]"'
+                    messagebox.showerror(
+                        "MCP-Server wurde beendet",
+                        f"Der MCP-Server ist mit Code {process.returncode} beendet worden.\n\n"
+                        f"Log: {MCP_SERVER_LOG_PATH}\n\n"
+                        f"Falls das MCP-Paket fehlt, installiere es im Projektordner mit:\n{install_command}\n\n"
+                        f"Letzte Logzeilen:\n{details or '(keine Logausgabe)'}",
+                        parent=self,
+                    )
             else:
                 self.mcp_status.set("gestoppt")
             self.mcp_start_button.configure(state="normal")

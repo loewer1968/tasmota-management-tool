@@ -116,6 +116,48 @@ def format_firmware_version(value):
     return str(value)
 
 
+def device_network_details(status):
+    """Extract Tasmota interface addresses and derive the ESP chip ID."""
+    if not isinstance(status, dict):
+        raise ValueError("Tasmota lieferte keine gültige Status-Antwort.")
+    network = status.get("StatusNET")
+    if not isinstance(network, dict):
+        raise ValueError("Status-Antwort enthält keine StatusNET-Daten.")
+
+    def format_mac(value, label, required=False):
+        if value in (None, ""):
+            if required:
+                raise ValueError(f"{label} fehlt in der Status-Antwort.")
+            return "—"
+        if not isinstance(value, str):
+            raise ValueError(f"{label} hat ein ungültiges Format.")
+        octets = value.replace("-", ":").split(":")
+        if len(octets) != 6 or any(
+                len(octet) != 2 or any(char not in "0123456789ABCDEF" for char in octet.upper())
+                for octet in octets):
+            raise ValueError(f"{label} hat ein ungültiges MAC-Adressformat.")
+        return ":".join(octet.upper() for octet in octets)
+
+    def format_ip(value):
+        if value in (None, "", "0.0.0.0"):
+            return "—"
+        return str(value)
+
+    wlan_mac = format_mac(network.get("Mac"), "WLAN-MAC", required=True)
+    ethernet = network.get("Ethernet")
+    if ethernet is not None and not isinstance(ethernet, dict):
+        raise ValueError("Ethernet-Daten in der Status-Antwort sind ungültig.")
+    ethernet = ethernet or {}
+    chip_id = "".join(wlan_mac.split(":")[-3:])
+    return {
+        "esp_chip_id": chip_id,
+        "wlan_mac": wlan_mac,
+        "ethernet_mac": format_mac(ethernet.get("Mac"), "Ethernet-MAC"),
+        "wlan_ip": format_ip(network.get("IPAddress")),
+        "ethernet_ip": format_ip(ethernet.get("IPAddress")),
+    }
+
+
 def device_details(data):
     if not isinstance(data, dict):
         return "Geräteinformationen nicht verfügbar", []
